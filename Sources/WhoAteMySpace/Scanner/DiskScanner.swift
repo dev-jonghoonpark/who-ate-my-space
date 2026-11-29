@@ -5,6 +5,9 @@ import Foundation
 /// - 최상위 하위 디렉토리들을 `TaskGroup`으로 분산 스캔(병렬), 각 서브트리는 동기 재귀로 처리.
 /// - 용량은 "디스크 할당 용량"(allocated size on disk)을 사용해 `du`와 유사하게 집계.
 /// - 심볼릭 링크는 따라가지 않는다(루프/중복 집계 방지).
+/// - 같은 저장 공간이 여러 경로로 보이는 경우는 한 번만 집계한다(`ScanPlan` 참고):
+///   firmlink(`/Users` ↔ `/System/Volumes/Data/Users`), 같은 볼륨의 이중 마운트,
+///   그래프트된 디스크 이미지(Cryptex), APFS 클론 파일.
 /// - 취소는 호출한 `Task`의 취소 상태(`Task.isCancelled`)를 따른다.
 struct DiskScanner {
 
@@ -33,7 +36,161 @@ struct DiskScanner {
         .totalFileAllocatedSizeKey,
         .fileAllocatedSizeKey,
         .nameKey,
+        .mayShareFileContentKey,
+        .fileContentIdentifierKey,
     ]
+
+    // MARK: - 중복 집계 방지 계획
+
+    /// 특정 디렉토리 경로에 도달했을 때의 처리.
+    enum PathRule: Sendable, Equatable {
+        /// 다른 경로로 이미 집계되는 내용이므로 건너뛴다.
+        case skip
+        /// 여기서부터 다른 볼륨이다(클론 식별자는 볼륨 단위로만 유일하다).
+        case volume(Int)
+    }
+
+    /// 스캔 루트 기준으로 미리 계산해 두는 경로 규칙.
+    struct ScanPlan: Sendable {
+        var rules: [String: PathRule] = [:]
+        var rootVolume = 0
+    }
+
+    /// 클론 파일(같은 데이터 블록을 공유하는 파일)을 한 번만 집계하기 위한 레지스트리.
+    final class CloneRegistry: @unchecked Sendable {
+        private struct Key: Hashable { let volume: Int; let contentID: Int64 }
+        private let lock = NSLock()
+        private var seen = Set<Key>()
+
+        /// 이 볼륨에서 해당 콘텐츠를 처음 보면 true.
+        func isFirst(volume: Int, contentID: Int64) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return seen.insert(Key(volume: volume, contentID: contentID)).inserted
+        }
+    }
+
+    /// Data 볼륨 마운트 지점. firmlink의 실제 대상이 이 아래에 있다.
+    private static let dataVolumePath = "/System/Volumes/Data"
+
+    /// `/usr/share/firmlinks`를 읽을 수 없을 때 쓰는 기본 firmlink 목록(Data 볼륨 기준 상대 경로).
+    private static let fallbackFirmlinks = [
+        "AppleInternal", "Applications", "Library", "Users", "Volumes", "cores", "opt", "private",
+        "usr/local", "usr/libexec/cups", "usr/share/snmp",
+        "System/Library/Caches", "System/Library/Assets", "System/Library/PreinstalledAssets",
+        "System/Library/AssetsV2", "System/Library/PreinstalledAssetsV2",
+        "System/Library/CoreServices/CoreTypes.bundle/Contents/Library", "System/Library/Speech",
+    ]
+
+    private static func firmlinkRelativePaths() -> [String] {
+        guard let text = try? String(contentsOfFile: "/usr/share/firmlinks", encoding: .utf8) else {
+            return fallbackFirmlinks
+        }
+        // 형식: "<firmlink 절대 경로>\t<Data 볼륨 기준 상대 경로>"
+        let parsed = text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let cols = line.split(separator: "\t")
+            return cols.count == 2 ? String(cols[1]) : nil
+        }
+        return parsed.isEmpty ? fallbackFirmlinks : parsed
+    }
+
+    /// 현재 마운트 목록 (마운트 지점, 장치 이름).
+    private static func currentMounts() -> [(path: String, device: String)] {
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&buffer, MNT_NOWAIT)
+        guard count > 0, let buffer else { return [] }
+        func string<T>(_ tuple: T) -> String {
+            withUnsafeBytes(of: tuple) { raw in
+                String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+            }
+        }
+        return (0..<Int(count)).map { i in
+            (string(buffer[i].f_mntonname), string(buffer[i].f_mntfromname))
+        }
+    }
+
+    /// 마운트를 "어느 볼륨인가"로 묶는 키. APFS 스냅샷 마운트(`/dev/disk3s1s1`)는
+    /// 원본 볼륨(`/dev/disk3s1`)과 같은 키를 갖는다.
+    private static func volumeKey(device: String, mountPath: String) -> String {
+        guard device.hasPrefix("/dev/") else { return device + "@" + mountPath }
+        if let range = device.range(of: #"^/dev/disk\d+s\d+(?=s\d+$)"#, options: .regularExpression) {
+            return String(device[range])
+        }
+        return device
+    }
+
+    private static func path(_ path: String, isWithin ancestor: String) -> Bool {
+        ancestor == "/" || path == ancestor || path.hasPrefix(ancestor + "/")
+    }
+
+    /// 스캔 루트 기준으로 경로 규칙을 만든다.
+    ///
+    /// - firmlink: macOS는 `/Users`, `/Applications` 등을 Data 볼륨
+    ///   (`/System/Volumes/Data/Users` …)에 firmlink로 연결한다. firmlink 쪽 경로가 스캔
+    ///   범위에 있으면 Data 볼륨 쪽 사본을 건너뛴다. `/System/Volumes/Data`를 직접 스캔하면
+    ///   아무것도 빠지지 않는다.
+    /// - 이중 마운트: 같은 볼륨이 두 곳에 마운트돼 있으면(예: 시스템 볼륨이 `/`의 스냅샷과
+    ///   `/System/Volumes/Update/mnt1`에 동시에) 경로가 짧은 쪽만 스캔한다.
+    static func makePlan(
+        rootPath: String,
+        mounts: [(path: String, device: String)] = currentMounts(),
+        firmlinks: [String] = firmlinkRelativePaths()
+    ) -> ScanPlan {
+        let root = rootPath.count > 1 && rootPath.hasSuffix("/") ? String(rootPath.dropLast()) : rootPath
+        var plan = ScanPlan()
+
+        var volumeIDs: [String: Int] = [:]
+        func volumeID(_ key: String) -> Int {
+            if let id = volumeIDs[key] { return id }
+            let id = volumeIDs.count + 1
+            volumeIDs[key] = id
+            return id
+        }
+
+        // 루트가 속한 볼륨: 루트를 포함하는 가장 깊은 마운트.
+        var keptMount: [String: String] = [:] // 볼륨 키 → 스캔하기로 한 마운트 지점
+        let containing = mounts
+            .filter { path(root, isWithin: $0.path) }
+            .max { $0.path.count < $1.path.count }
+        if let containing {
+            let key = volumeKey(device: containing.device, mountPath: containing.path)
+            keptMount[key] = containing.path
+            plan.rootVolume = volumeID(key)
+        }
+
+        // 스캔 범위 안의 마운트 지점: 이미 스캔하는 볼륨이면 건너뛰고, 아니면 볼륨 전환.
+        let inScope = mounts
+            .filter { $0.path != root && path($0.path, isWithin: root) }
+            .sorted { ($0.path.count, $0.path) < ($1.path.count, $1.path) }
+        for mount in inScope {
+            let key = volumeKey(device: mount.device, mountPath: mount.path)
+            if let kept = keptMount[key], kept != mount.path {
+                plan.rules[mount.path] = .skip
+            } else {
+                keptMount[key] = mount.path
+                plan.rules[mount.path] = .volume(volumeID(key))
+            }
+        }
+
+        // firmlink: 실제 내용은 Data 볼륨에 있다.
+        let dataVolume = mounts.first { $0.path == dataVolumePath }
+            .map { volumeID(volumeKey(device: $0.device, mountPath: $0.path)) }
+        for rel in firmlinks {
+            let source = "/" + rel
+            if path(source, isWithin: root) {
+                plan.rules[dataVolumePath + "/" + rel] = .skip
+                if let dataVolume, source != root { plan.rules[source] = .volume(dataVolume) }
+            }
+            if let dataVolume, path(root, isWithin: source) { plan.rootVolume = dataVolume }
+        }
+        return plan
+    }
+
+    /// 스캔 한 번 동안 공유되는 상태.
+    private struct Context: Sendable {
+        let plan: ScanPlan
+        let stats: Stats
+        let clones = CloneRegistry()
+    }
 
     /// 루트 URL을 스캔한다. `onProgress`는 약 0.1초마다 백그라운드에서 호출되므로
     /// 호출 측에서 메인 스레드로 전환해야 한다. 취소되면 부분 트리를 반환한다.
@@ -74,6 +231,10 @@ struct DiskScanner {
 
         root.size = Self.allocatedSize(rv) // 디렉토리 자체 블록
 
+        let plan = Self.makePlan(rootPath: rootURL.standardizedFileURL.path)
+        let context = Context(plan: plan, stats: stats)
+        let rootVolume = plan.rootVolume
+
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: Array(Self.resourceKeys),
@@ -91,10 +252,13 @@ struct DiskScanner {
                 let entryIsDir = (erv?.isDirectory ?? false) && !entryIsLink
 
                 if entryIsDir {
+                    guard let volume = Self.volumeForDirectory(entry, parentVolume: rootVolume, plan: plan) else {
+                        continue // 다른 경로로 이미 집계되는 디렉토리
+                    }
                     let ownSize = Self.allocatedSize(erv)
-                    group.addTask { Self.walk(entry, ownSize: ownSize, stats: stats) }
+                    group.addTask { Self.walk(entry, ownSize: ownSize, volume: volume, context: context) }
                 } else {
-                    let size = Self.allocatedSize(erv)
+                    let size = Self.fileSize(entry, erv, volume: rootVolume, context: context)
                     stats.add(files: 1, bytes: size)
                     let child = FileNode(url: entry, name: entry.lastPathComponent, isDirectory: false, size: size)
                     child.parent = root
@@ -115,7 +279,7 @@ struct DiskScanner {
     }
 
     /// 디렉토리 한 그루를 동기 재귀로 스캔. 호출 측 Task의 취소를 존중한다.
-    private static func walk(_ url: URL, ownSize: Int64, stats: Stats) -> FileNode {
+    private static func walk(_ url: URL, ownSize: Int64, volume: Int, context: Context) -> FileNode {
         let node = FileNode(url: url, name: url.lastPathComponent, isDirectory: true)
         node.size = ownSize
 
@@ -138,10 +302,13 @@ struct DiskScanner {
 
             let child: FileNode
             if isDir {
-                child = walk(entry, ownSize: allocatedSize(erv), stats: stats)
+                guard let childVolume = volumeForDirectory(entry, parentVolume: volume, plan: context.plan) else {
+                    continue // 다른 경로로 이미 집계되는 디렉토리
+                }
+                child = walk(entry, ownSize: allocatedSize(erv), volume: childVolume, context: context)
             } else {
-                let size = allocatedSize(erv)
-                stats.add(files: 1, bytes: size)
+                let size = fileSize(entry, erv, volume: volume, context: context)
+                context.stats.add(files: 1, bytes: size)
                 child = FileNode(url: entry, name: entry.lastPathComponent, isDirectory: false, size: size)
             }
             child.parent = node
@@ -149,6 +316,60 @@ struct DiskScanner {
             node.size += child.size
         }
         return node
+    }
+
+    /// 하위 디렉토리가 속한 볼륨 ID를 돌려준다. 건너뛰어야 하는 디렉토리면 nil.
+    private static func volumeForDirectory(_ url: URL, parentVolume: Int, plan: ScanPlan) -> Int? {
+        let path = url.path
+        switch plan.rules[path] {
+        case .skip: return nil
+        case .volume(let id): return id
+        case nil: break
+        }
+        if isGraftRoot(path) { return nil }
+        return parentVolume
+    }
+
+    /// 디스크 이미지가 그래프트된 디렉토리인지(예: `/System/Volumes/Preboot/Cryptexes/OS`).
+    ///
+    /// 그래프트는 마운트 목록에 나오지 않고 장치 번호도 부모와 같지만, 내용은 같은 볼륨에 있는
+    /// 이미지 파일(`os.dmg`)의 것이라 그대로 스캔하면 이미지 파일과 이중으로 집계된다.
+    /// 그래프트 루트는 삭제 금지 플래그(`SF_NOUNLINK`)가 붙어 있고, 경로로 직접 조회한
+    /// 콘텐츠 식별자가 이미지 내부 루트 inode(2)인데 디렉토리 자체의 inode는 2가 아니다.
+    /// (디렉토리 나열로 얻은 식별자는 그래프트 이전 값이라 쓸 수 없어 새로 조회한다.)
+    private static func isGraftRoot(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0, st.st_flags & UInt32(SF_NOUNLINK) != 0, st.st_ino != 2 else {
+            return false
+        }
+        let fresh = try? URL(fileURLWithPath: path, isDirectory: true)
+            .resourceValues(forKeys: [.fileContentIdentifierKey])
+        return fresh?.fileContentIdentifier == 2
+    }
+
+    /// 파일 한 개의 집계 용량. APFS 클론은 처음 만난 파일만 전체 용량으로 집계하고,
+    /// 이후에 만난 클론은 다른 파일과 공유하지 않는 블록(private size)만 집계한다.
+    private static func fileSize(_ url: URL, _ rv: URLResourceValues?, volume: Int, context: Context) -> Int64 {
+        let size = allocatedSize(rv)
+        guard size > 0, rv?.mayShareFileContent == true, let contentID = rv?.fileContentIdentifier else {
+            return size
+        }
+        if context.clones.isFirst(volume: volume, contentID: contentID) { return size }
+        return min(size, privateSize(atPath: url.path) ?? 0)
+    }
+
+    /// 다른 파일과 공유하지 않는 블록의 크기(`ATTR_CMNEXT_PRIVATESIZE`).
+    private static func privateSize(atPath path: String) -> Int64? {
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE)
+        // 결과: UInt32 길이 + off_t 값.
+        var buffer = [UInt8](repeating: 0, count: MemoryLayout<UInt32>.size + MemoryLayout<off_t>.size)
+        let options = UInt32(FSOPT_NOFOLLOW) | UInt32(FSOPT_ATTR_CMN_EXTENDED)
+        guard getattrlist(path, &attrs, &buffer, buffer.count, options) == 0 else { return nil }
+        return buffer.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: MemoryLayout<UInt32>.size, as: off_t.self)
+        }
     }
 
     private static func allocatedSize(_ rv: URLResourceValues?) -> Int64 {
