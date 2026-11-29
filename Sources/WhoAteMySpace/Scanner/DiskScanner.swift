@@ -7,7 +7,7 @@ import Foundation
 /// - 심볼릭 링크는 따라가지 않는다(루프/중복 집계 방지).
 /// - 같은 저장 공간이 여러 경로로 보이는 경우는 한 번만 집계한다(`ScanPlan` 참고):
 ///   firmlink(`/Users` ↔ `/System/Volumes/Data/Users`), 같은 볼륨의 이중 마운트,
-///   그래프트된 디스크 이미지(Cryptex), APFS 클론 파일.
+///   그래프트된 디스크 이미지(Cryptex), APFS 클론 파일, 하드링크.
 /// - 취소는 호출한 `Task`의 취소 상태(`Task.isCancelled`)를 따른다.
 struct DiskScanner {
 
@@ -38,6 +38,7 @@ struct DiskScanner {
         .nameKey,
         .mayShareFileContentKey,
         .fileContentIdentifierKey,
+        .linkCountKey,
     ]
 
     // MARK: - 중복 집계 방지 계획
@@ -56,7 +57,7 @@ struct DiskScanner {
         var rootVolume = 0
     }
 
-    /// 클론 파일(같은 데이터 블록을 공유하는 파일)을 한 번만 집계하기 위한 레지스트리.
+    /// 클론·하드링크(같은 데이터 블록을 가리키는 파일)를 한 번만 집계하기 위한 레지스트리.
     final class CloneRegistry: @unchecked Sendable {
         private struct Key: Hashable { let volume: Int; let contentID: Int64 }
         private let lock = NSLock()
@@ -195,9 +196,12 @@ struct DiskScanner {
     /// 루트 URL을 스캔한다. `onProgress`는 약 0.1초마다 백그라운드에서 호출되므로
     /// 호출 측에서 메인 스레드로 전환해야 한다. 취소되면 부분 트리를 반환한다.
     func scan(
-        rootURL: URL,
+        rootURL requestedURL: URL,
         onProgress: @escaping @Sendable (_ files: Int, _ bytes: Int64) -> Void
     ) async -> FileNode {
+        // 심볼릭 링크를 거친 경로(`/Volumes/Macintosh HD` → `/`)로 들어오면 하위 경로가
+        // 중복 방지 규칙(실제 경로 기준)과 맞지 않으므로, 먼저 실제 경로로 바꾼다.
+        let rootURL = Self.resolvedURL(requestedURL)
         let stats = Stats()
 
         // 주기적 진행률 보고 루프.
@@ -231,7 +235,7 @@ struct DiskScanner {
 
         root.size = Self.allocatedSize(rv) // 디렉토리 자체 블록
 
-        let plan = Self.makePlan(rootPath: rootURL.standardizedFileURL.path)
+        let plan = Self.makePlan(rootPath: rootURL.path)
         let context = Context(plan: plan, stats: stats)
         let rootVolume = plan.rootVolume
 
@@ -276,6 +280,13 @@ struct DiskScanner {
 
         root.finalizeSorting()
         return root
+    }
+
+    /// 심볼릭 링크를 모두 푼 실제 경로의 URL. 풀 수 없으면 원래 URL.
+    static func resolvedURL(_ url: URL) -> URL {
+        guard let resolved = realpath(url.path, nil) else { return url }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved))
     }
 
     /// 디렉토리 한 그루를 동기 재귀로 스캔. 호출 측 Task의 취소를 존중한다.
@@ -347,14 +358,18 @@ struct DiskScanner {
         return fresh?.fileContentIdentifier == 2
     }
 
-    /// 파일 한 개의 집계 용량. APFS 클론은 처음 만난 파일만 전체 용량으로 집계하고,
-    /// 이후에 만난 클론은 다른 파일과 공유하지 않는 블록(private size)만 집계한다.
+    /// 파일 한 개의 집계 용량. 같은 데이터를 가리키는 파일은 처음 만난 것만 전체 용량으로 집계한다.
+    /// - 하드링크: 이후에 만난 링크는 0.
+    /// - APFS 클론: 이후에 만난 클론은 다른 파일과 공유하지 않는 블록(private size)만.
     private static func fileSize(_ url: URL, _ rv: URLResourceValues?, volume: Int, context: Context) -> Int64 {
         let size = allocatedSize(rv)
-        guard size > 0, rv?.mayShareFileContent == true, let contentID = rv?.fileContentIdentifier else {
+        let isHardLinked = (rv?.linkCount ?? 1) > 1
+        let mayBeClone = rv?.mayShareFileContent == true
+        guard size > 0, isHardLinked || mayBeClone, let contentID = rv?.fileContentIdentifier else {
             return size
         }
         if context.clones.isFirst(volume: volume, contentID: contentID) { return size }
+        if isHardLinked { return 0 }
         return min(size, privateSize(atPath: url.path) ?? 0)
     }
 

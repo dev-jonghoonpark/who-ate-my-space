@@ -54,3 +54,12 @@
 "category.app" = "Apps / Executables";
 "category.disk" = "Disk Images";
 "category.other" = "Other";
+
+/* Export */
+"Export" = "Export";
+"Copy AI prompt" = "Copy AI prompt";
+"Save as Markdown…" = "Save as Markdown…";
+"Save as JSON…" = "Save as JSON…";
+"Couldn't save the report: %@" = "Couldn't save the report: %@";
+"Copied. Paste it into an AI chat to ask what is safe to delete.\nThe report includes file and folder names and paths." = "Copied. Paste it into an AI chat to ask what is safe to delete.\nThe report includes file and folder names and paths.";
+"export.aiPrompt" = "Below is a disk usage report from my Mac. Recommend what I can safely delete to free up space, largest savings first (caches, build artifacts, old downloads, unused app data, and so on). For each item, explain what it is, what happens if I delete it, and the safest way to remove it. Do not recommend deleting system files or anything you are unsure about; list those separately as \"check before deleting\".";

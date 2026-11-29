@@ -20,6 +20,7 @@ macOS용 디스크 사용량 시각화 도구 — Windows의 [SpaceSniffer](http
 - hover 시 경로/용량 표시, 하이라이트
 - 우클릭 메뉴: Finder에서 보기 / 열기 / 경로 복사 / 휴지통으로 이동
 - 볼륨 여유·전체 용량 표시
+- 분석 결과 내보내기(Markdown / JSON), AI에게 무엇을 지워도 되는지 물어볼 질문 복사
 - **시스템 설정 → 저장 공간** 으로 바로 가는 버튼
 - 영어 / 한국어 로컬라이즈 (시스템 언어를 따름)
 
@@ -33,7 +34,7 @@ macOS용 디스크 사용량 시각화 도구 — Windows의 [SpaceSniffer](http
 
 - macOS 13 (Ventura) 이상
 - Xcode 15+
-- [XcodeGen](https://github.com/yonyz/XcodeGen) (`brew install xcodegen`)
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
 ## 빌드 & 실행
 

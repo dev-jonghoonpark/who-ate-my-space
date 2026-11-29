@@ -24,6 +24,8 @@ targets:
         buildPhase: resources
       - path: Resources/ko.lproj
         buildPhase: resources
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.hooney.WhoAteMySpace
