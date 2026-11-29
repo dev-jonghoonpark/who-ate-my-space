@@ -24,6 +24,7 @@ then clean it up straight to the Trash.
 - Hover to show path and size, with highlight
 - Right-click menu: Reveal in Finder / Open / Copy path / Move to Trash
 - Volume free / total capacity display
+- Export the analysis (Markdown / JSON), or copy a ready-made prompt to ask an AI what is safe to delete
 - One-click shortcut to **System Settings → Storage**
 - English / Korean localization (follows the system language)
 
@@ -43,7 +44,7 @@ change; everything else needs a rescan.
 
 - macOS 13 (Ventura) or later
 - Xcode 15+
-- [XcodeGen](https://github.com/yonyz/XcodeGen) (`brew install xcodegen`)
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
 ## Build & run
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class ScanViewModel: ObservableObject {
@@ -22,11 +23,16 @@ final class ScanViewModel: ObservableObject {
     @Published var progressFiles: Int = 0
     @Published var progressBytes: Int64 = 0
     @Published var errorMessage: String?
+    /// 작업 완료 안내(오류 아님).
+    @Published var infoMessage: String?
 
     @Published var volumeFreeBytes: Int64?
     @Published var volumeTotalBytes: Int64?
 
     private var scanTask: Task<Void, Never>?
+    /// 스캔을 시작하거나 취소할 때마다 증가. 취소된 이전 스캔이 뒤늦게 끝나면서
+    /// 새 스캔의 화면 상태나 진행률을 덮어쓰지 못하게 한다.
+    private var scanGeneration = 0
 
     var canZoomOut: Bool {
         guard let current = currentRoot, let root = scanRoot else { return false }
@@ -49,6 +55,8 @@ final class ScanViewModel: ObservableObject {
 
     func scan(url: URL) {
         scanTask?.cancel()
+        scanGeneration &+= 1
+        let generation = scanGeneration
         state = .scanning
         progressFiles = 0
         progressBytes = 0
@@ -62,14 +70,13 @@ final class ScanViewModel: ObservableObject {
             guard let self else { return }
             let root = await scanner.scan(rootURL: url) { files, bytes in
                 Task { @MainActor in
+                    guard generation == self.scanGeneration else { return }
                     self.progressFiles = files
                     self.progressBytes = bytes
                 }
             }
-            guard !Task.isCancelled else {
-                self.state = .idle
-                return
-            }
+            // 취소됐거나 더 새로운 스캔이 시작됐으면 결과를 버린다(상태는 취소·시작한 쪽이 이미 정했다).
+            guard !Task.isCancelled, generation == self.scanGeneration else { return }
             self.scanRoot = root
             self.currentRoot = root
             self.state = .loaded
@@ -84,6 +91,7 @@ final class ScanViewModel: ObservableObject {
     func cancelScan() {
         scanTask?.cancel()
         scanTask = nil
+        scanGeneration &+= 1
         state = .idle
     }
 
@@ -124,6 +132,46 @@ final class ScanViewModel: ObservableObject {
         } catch {
             errorMessage = String(localized: "Couldn't move to Trash: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Export
+
+    enum ExportFormat {
+        case json
+        case markdown
+    }
+
+    /// 현재 보고 있는(줌된) 폴더 기준 리포트. 스캔 결과가 없으면 nil.
+    private func makeReport() -> AnalysisReport? {
+        guard let root = currentRoot ?? scanRoot else { return nil }
+        return AnalysisReport.make(root: root, volumeCapacity: volumeTotalBytes, volumeFree: volumeFreeBytes)
+    }
+
+    /// 분석 결과를 파일로 저장한다.
+    func exportReport(as format: ExportFormat) {
+        guard let report = makeReport() else { return }
+        let day = String(report.generatedAt.prefix(10))
+        do {
+            switch format {
+            case .json:
+                try FileActions.save(try report.jsonData(), suggestedName: "disk-usage-\(day).json", contentType: .json)
+            case .markdown:
+                try FileActions.save(
+                    Data(report.markdown().utf8),
+                    suggestedName: "disk-usage-\(day).md",
+                    contentType: UTType(filenameExtension: "md") ?? .plainText
+                )
+            }
+        } catch {
+            errorMessage = String(localized: "Couldn't save the report: \(error.localizedDescription)")
+        }
+    }
+
+    /// "무엇을 지워도 되는지" 묻는 질문과 리포트를 클립보드에 복사한다(AI 채팅에 붙여 넣는 용도).
+    func copyAIPrompt() {
+        guard let report = makeReport() else { return }
+        FileActions.copyText(report.aiPrompt())
+        infoMessage = String(localized: "Copied. Paste it into an AI chat to ask what is safe to delete.\nThe report includes file and folder names and paths.")
     }
 
     // MARK: - Volume info
