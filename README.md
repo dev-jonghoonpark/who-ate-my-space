@@ -17,13 +17,13 @@ is safe to delete.
 
 ![Who Ate My Space — scanning the root (/)](docs/screenshot.png)
 
-> A scan of the root (`/`). Folder headers show name and size; files are filled
-> with type-based colors (e.g. green = image `Docker.raw`, magenta = disk image
-> `rootfs.img`).
+> A scan of the root (`/`) with the **Export** menu open. Folder headers show
+> name and size; files are filled with type-based colors (e.g. magenta = disk
+> image `rootfs.img`, orange = archive `Other.zip`).
 >
-> This screenshot is from v0.1.0. It predates the **Export** menu and the v0.1.1
-> fix for duplicate counting, so its total is larger than the disk itself.
-> Current versions don't count the same storage twice this way.
+> The total (629.94 GB) is larger than the disk (494.38 GB) because an external
+> drive mounted under `/Volumes` is included in the scan. See
+> [How sizes are counted](#how-sizes-are-counted).
 
 ## Features
 
@@ -128,6 +128,10 @@ than one place, so the scanner avoids counting it twice:
 - **Grafted disk images** (`Preboot/Cryptexes`): skipped, because the image file is already counted.
 - **APFS clones**: the first copy found counts in full; later ones add only the blocks they don't share. A Finder duplicate can therefore show a size near zero.
 - **Hard links**: the first link found counts in full; the others count as zero (e.g. pnpm stores).
+
+Other volumes mounted inside the scanned folder, such as external drives under
+`/Volumes`, are scanned too. A scan of `/` can therefore show a total larger
+than the startup disk.
 
 Symbolic links inside the scanned folder aren't followed. If you choose a folder
 through a symbolic link, the app scans the real folder.
