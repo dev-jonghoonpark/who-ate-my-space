@@ -110,7 +110,8 @@ final class DiskScannerPlanTests: XCTestCase {
 
         let plan = DiskScanner.makePlan(rootPath: "/", mounts: autofs, firmlinks: [])
 
-        XCTAssertTrue(skipped(plan).isEmpty)
+        // 가상 경로 디렉토리 규칙은 마운트와 무관하므로 제외하고 본다.
+        XCTAssertTrue(skipped(plan).subtracting(DiskScanner.virtualRootDirectories).isEmpty)
     }
 
     // MARK: - 경계 조건

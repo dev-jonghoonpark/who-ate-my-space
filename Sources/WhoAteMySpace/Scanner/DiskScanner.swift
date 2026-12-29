@@ -78,6 +78,11 @@ struct DiskScanner {
     /// Data 볼륨 마운트 지점. firmlink의 실제 대상이 이 아래에 있다.
     private static let dataVolumePath = "/System/Volumes/Data"
 
+    /// 루트에 있는 경로 해석용 특수 디렉토리. 실제 저장 공간이 아니라 다른 경로로 들어가는 입구다.
+    /// - `/.nofollow`: 최신 macOS에서 목록을 읽으면 `/` 전체가 나와, 스캔하면 디스크가 두 번 집계된다.
+    /// - `/.resolve`, `/.vol`(volfs): 지금은 목록이 비어 있지만 같은 성격이라 함께 건너뛴다.
+    static let virtualRootDirectories = ["/.nofollow", "/.resolve", "/.vol"]
+
     /// `/usr/share/firmlinks`를 읽을 수 없을 때 쓰는 기본 firmlink 목록(Data 볼륨 기준 상대 경로).
     private static let fallbackFirmlinks = [
         "AppleInternal", "Applications", "Library", "Users", "Volumes", "cores", "opt", "private",
@@ -161,6 +166,11 @@ struct DiskScanner {
             let key = volumeKey(device: containing.device, mountPath: containing.path)
             keptMount[key] = containing.path
             plan.rootVolume = volumeID(key)
+        }
+
+        // 가상 경로 디렉토리: 다른 경로의 내용을 비추므로 항상 건너뛴다.
+        for virtual in virtualRootDirectories where virtual != root && path(virtual, isWithin: root) {
+            plan.rules[virtual] = .skip
         }
 
         // 스캔 범위 안의 마운트 지점: 이미 스캔하는 볼륨이면 건너뛰고, 아니면 볼륨 전환.
@@ -294,10 +304,23 @@ struct DiskScanner {
     }
 
     /// 심볼릭 링크를 모두 푼 실제 경로의 URL. 풀 수 없으면 원래 URL.
+    /// `/.nofollow` 아래 경로는 `/` 아래 실제 경로로 바꾼다.
     static func resolvedURL(_ url: URL) -> URL {
-        guard let resolved = realpath(url.path, nil) else { return url }
+        guard let resolved = realpath(url.path, nil) else {
+            return URL(fileURLWithPath: strippingNofollowPrefix(url.path))
+        }
         defer { free(resolved) }
-        return URL(fileURLWithPath: String(cString: resolved))
+        return URL(fileURLWithPath: strippingNofollowPrefix(String(cString: resolved)))
+    }
+
+    /// `/.nofollow/X` → `/X`. 같은 저장 공간인데, 중복 방지 규칙은 실제 경로 기준이라
+    /// 접두사가 남아 있으면 firmlink·마운트 규칙이 하나도 맞지 않는다(`realpath`도 접두사를 남김).
+    /// `/.resolve`, `/.vol`은 경로 구조가 달라 단순히 떼어낼 수 없으므로 대상이 아니다.
+    static func strippingNofollowPrefix(_ path: String) -> String {
+        let prefix = "/.nofollow"
+        guard path == prefix || path.hasPrefix(prefix + "/") else { return path }
+        let rest = String(path.dropFirst(prefix.count))
+        return rest.isEmpty || rest == "/" ? "/" : rest
     }
 
     /// 디렉토리 한 그루를 동기 재귀로 스캔. 호출 측 Task의 취소를 존중한다.
@@ -361,8 +384,8 @@ struct DiskScanner {
     }
 
     /// 하위 디렉토리가 속한 볼륨 ID를 돌려준다. 건너뛰어야 하는 디렉토리면 nil.
-    private static func volumeForDirectory(_ url: URL, parentVolume: Int, plan: ScanPlan) -> Int? {
-        let path = url.path
+    static func volumeForDirectory(_ url: URL, parentVolume: Int, plan: ScanPlan) -> Int? {
+        let path = ruleKey(url)
         switch plan.rules[path] {
         case .skip: return nil
         case .volume(let id): return id
@@ -370,6 +393,19 @@ struct DiskScanner {
         }
         if isGraftRoot(path) { return nil }
         return parentVolume
+    }
+
+    /// 경로 규칙 조회용 키. 끝의 `/`를 뗀다.
+    /// 디렉토리 나열로 얻은 URL 중 일부(`/.nofollow`)는 `path`에 끝 `/`가 남아 규칙과 어긋난다.
+    static func ruleKey(_ url: URL) -> String {
+        ruleKey(path: url.path)
+    }
+
+    /// `ruleKey(_:)`의 문자열판. URL 생성자는 끝 `/`를 스스로 떼므로 이쪽으로 검증한다.
+    static func ruleKey(path: String) -> String {
+        var path = path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        return path
     }
 
     /// 디스크 이미지가 그래프트된 디렉토리인지(예: `/System/Volumes/Preboot/Cryptexes/OS`).
