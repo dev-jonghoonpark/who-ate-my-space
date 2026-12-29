@@ -18,6 +18,10 @@ final class FileNode: Identifiable {
     /// 스캔 중 접근 거부/오류로 일부 항목을 건너뛴 디렉토리 표시.
     var hadAccessError: Bool = false
 
+    /// 클라우드 전용 콘텐츠(미다운로드 플레이스홀더, `~/Library/CloudStorage`)라 열거하지 않은 디렉토리.
+    /// 자식이 없어도 실제로 빈 폴더는 아니다.
+    var skippedCloudContents: Bool = false
+
     weak var parent: FileNode?
 
     init(url: URL, name: String, isDirectory: Bool, size: Int64 = 0, children: [FileNode] = []) {
