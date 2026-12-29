@@ -24,6 +24,14 @@ struct ContentView: View {
         } message: {
             Text(viewModel.errorMessage ?? "")
         }
+        .alert("Export", isPresented: Binding(
+            get: { viewModel.infoMessage != nil },
+            set: { if !$0 { viewModel.infoMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.infoMessage = nil }
+        } message: {
+            Text(viewModel.infoMessage ?? "")
+        }
     }
 
     // MARK: - Idle
@@ -105,6 +113,16 @@ struct ContentView: View {
                 Label("Up one level", systemImage: "arrow.up.left")
             }
             .disabled(!viewModel.canZoomOut)
+
+            Menu {
+                Button("Copy AI prompt") { viewModel.copyAIPrompt() }
+                Divider()
+                Button("Save as Markdown…") { viewModel.exportReport(as: .markdown) }
+                Button("Save as JSON…") { viewModel.exportReport(as: .json) }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .fixedSize()
 
             Spacer()
 

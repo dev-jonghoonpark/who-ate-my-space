@@ -3,7 +3,8 @@ import Foundation
 /// 파일/폴더 트리의 한 노드. 트리 구조 + 부모 역참조가 필요하므로 참조 타입(class).
 /// 백그라운드 스레드에서 구축한 뒤 메인에서 읽기만 한다.
 final class FileNode: Identifiable {
-    let id = UUID()
+    /// 객체 자체로 식별한다(노드가 수백만 개라 노드마다 UUID를 만들지 않는다).
+    var id: ObjectIdentifier { ObjectIdentifier(self) }
     let url: URL
     let name: String
     let isDirectory: Bool
