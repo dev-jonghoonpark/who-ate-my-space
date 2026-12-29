@@ -8,6 +8,11 @@ import Foundation
 /// - 같은 저장 공간이 여러 경로로 보이는 경우는 한 번만 집계한다(`ScanPlan` 참고):
 ///   firmlink(`/Users` ↔ `/System/Volumes/Data/Users`), 같은 볼륨의 이중 마운트,
 ///   그래프트된 디스크 이미지(Cryptex), APFS 클론 파일, 하드링크.
+/// - 클라우드 플레이스홀더(dataless, 예: Google Drive/iCloud 미다운로드 폴더)는 열거하지 않는다.
+///   열거 시 File Provider가 다운로드를 시도하며 `getattrlistbulk`에서 무기한 블록될 수 있고,
+///   어차피 로컬 디스크를 차지하지 않는다.
+/// - 같은 이유로 `~/Library/CloudStorage`(File Provider 마운트 지점)는 하위 탐색 중 만나면 건너뛴다.
+///   사용자가 그 안을 직접 루트로 고른 경우엔 스캔한다.
 /// - 취소는 호출한 `Task`의 취소 상태(`Task.isCancelled`)를 따른다.
 struct DiskScanner {
 
@@ -235,6 +240,12 @@ struct DiskScanner {
 
         root.size = Self.allocatedSize(rv) // 디렉토리 자체 블록
 
+        // 목록을 읽기 전에 검사해야 한다(읽는 순간 블록될 수 있음).
+        if Self.isDataless(rootURL) {
+            root.skippedCloudContents = true
+            return root
+        }
+
         let plan = Self.makePlan(rootPath: rootURL.path)
         let context = Context(plan: plan, stats: stats)
         let rootVolume = plan.rootVolume
@@ -295,6 +306,11 @@ struct DiskScanner {
         node.size = ownSize
 
         if Task.isCancelled { return node }
+        // 클라우드 콘텐츠는 열지 않는다(File Provider 응답 대기로 무기한 블록 방지).
+        if isDataless(url) || isCloudStorageMount(url) {
+            node.skippedCloudContents = true
+            return node
+        }
 
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: url,
@@ -327,6 +343,21 @@ struct DiskScanner {
             node.size += child.size
         }
         return node
+    }
+
+    /// `SF_DATALESS` 플래그(내용이 로컬에 없는 File Provider 플레이스홀더)를 검사한다.
+    /// lstat은 플레이스홀더를 물질화(materialize)하지 않으므로 안전하게 검사할 수 있다.
+    static func isDataless(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return st.st_flags & UInt32(SF_DATALESS) != 0
+    }
+
+    /// `<home>/Library/CloudStorage` 디렉토리 자체인지. 경로 접미사로 비교해
+    /// 다른 사용자 홈이나 `/System/Volumes/Data/...` 경유 경로도 잡는다.
+    static func isCloudStorageMount(_ url: URL) -> Bool {
+        let components = url.standardizedFileURL.pathComponents
+        return components.count >= 2 && components.suffix(2) == ["Library", "CloudStorage"]
     }
 
     /// 하위 디렉토리가 속한 볼륨 ID를 돌려준다. 건너뛰어야 하는 디렉토리면 nil.
